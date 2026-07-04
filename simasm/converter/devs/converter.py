@@ -131,6 +131,11 @@ class DEVSConverter:
         self._comment("Coordinator event type")
         self._line("domain ComponentEvent")
 
+        if self._get_service_capacity() > 1:
+            self._blank()
+            self._comment("Multi-server finish time tracking")
+            self._line("domain FinishTime")
+
     def _emit_constants(self):
         self._section("Constants")
         for pname, pspec in self.spec.parameters.items():
@@ -154,9 +159,12 @@ class DEVSConverter:
 
         self._blank()
         self._comment("Per-component state variables")
+        multi = self._get_service_capacity() > 1
         for am in self.spec.atomic_models:
             for vname, vspec in am.state_variables.items():
                 self._line(f"var {am.name}_{vname}: {vspec.type}")
+            if multi and self._is_server_component(am):
+                self._line(f"var {am.name}_finish_list: List<FinishTime>")
 
         if self.spec.state_variables:
             self._blank()
@@ -207,6 +215,8 @@ class DEVSConverter:
         self._comment("Event list entry properties")
         self._line("dynamic function cel_component(e: ComponentEvent): Component")
         self._line("dynamic function cel_time(e: ComponentEvent): Real")
+        if self._get_service_capacity() > 1:
+            self._line("dynamic function ft_time(e: FinishTime): Real")
 
     def _emit_component_rules(self):
         self._section("Component Rules (Atomic Model Transitions)")
@@ -219,6 +229,10 @@ class DEVSConverter:
             self._blank()
 
     def _emit_internal_transition(self, am: AtomicModelSpec):
+        if self._is_server_component(am) and self._get_service_capacity() > 1:
+            self._emit_multi_server_internal_transition(am)
+            return
+
         self._comment(f"Internal transition: delta_int for {am.name}")
         self._line(f"rule internal_transition_{am.name}() =")
         self.indent += 1
@@ -253,7 +267,71 @@ class DEVSConverter:
         self.indent -= 1
         self._line("endrule")
 
+    def _emit_multi_server_internal_transition(self, am: AtomicModelSpec):
+        n = am.name
+        stime = self._get_busy_time_advance(am)
+        self._comment(f"Internal transition: delta_int for {n} (multi-server c={self._get_service_capacity()})")
+        self._line(f"rule internal_transition_{n}() =")
+        self.indent += 1
+
+        self._line(f'if phase_{n} == "starting" then')
+        self.indent += 1
+        self._line(f'phase_{n} := "busy"')
+        self._line(f"{n}_queue_count := {n}_queue_count - 1")
+        self._line(f"{n}_server_count := {n}_server_count + 1")
+        self._line("let new_finish = new FinishTime")
+        self._line(f"ft_time(new_finish) := sim_clocktime + {stime}")
+        self._line(f"lib.add({n}_finish_list, new_finish)")
+        self._line(f"if {n}_queue_count > 0 and {n}_server_count < service_capacity then")
+        self.indent += 1
+        self._line(f'phase_{n} := "starting"')
+        self.indent -= 1
+        self._line("endif")
+        self.indent -= 1
+
+        self._line(f'elseif phase_{n} == "busy" then')
+        self.indent += 1
+        self._line(f'lib.sort({n}_finish_list, "ft_time")')
+        self._line(f"let finished = lib.pop({n}_finish_list)")
+        self._line(f"{n}_server_count := {n}_server_count - 1")
+        self._line(f"if {n}_queue_count > 0 then")
+        self.indent += 1
+        self._line(f'phase_{n} := "starting"')
+        self.indent -= 1
+        self._line(f"elseif {n}_server_count == 0 then")
+        self.indent += 1
+        self._line(f'phase_{n} := "passive"')
+        self.indent -= 1
+        self._line("endif")
+        self.indent -= 1
+
+        self._line("endif")
+        self._blank()
+        self._line(f"tl_{n} := sim_clocktime")
+        self._line(f'if phase_{n} == "passive" then')
+        self.indent += 1
+        self._line(f"tn_{n} := sim_clocktime + 999999999.0")
+        self.indent -= 1
+        self._line(f'elseif phase_{n} == "starting" then')
+        self.indent += 1
+        self._line(f"tn_{n} := sim_clocktime + 0.0")
+        self.indent -= 1
+        self._line("else")
+        self.indent += 1
+        self._line(f'lib.sort({n}_finish_list, "ft_time")')
+        self._line(f"let earliest = lib.get({n}_finish_list, 0)")
+        self._line(f"tn_{n} := ft_time(earliest)")
+        self.indent -= 1
+        self._line("endif")
+
+        self.indent -= 1
+        self._line("endrule")
+
     def _emit_external_transition(self, am: AtomicModelSpec):
+        if self._is_server_component(am) and self._get_service_capacity() > 1:
+            self._emit_multi_server_external_transition(am)
+            return
+
         self._comment(f"External transition: delta_ext for {am.name}")
         self._line(f"rule external_transition_{am.name}() =")
         self.indent += 1
@@ -292,6 +370,34 @@ class DEVSConverter:
                 first = False
 
             self._line("endif")
+        self.indent -= 1
+        self._line("endrule")
+
+    def _emit_multi_server_external_transition(self, am: AtomicModelSpec):
+        n = am.name
+        self._comment(f"External transition: delta_ext for {n} (multi-server c={self._get_service_capacity()})")
+        self._line(f"rule external_transition_{n}() =")
+        self.indent += 1
+
+        self._line(f"{n}_queue_count := {n}_queue_count + 1")
+        self._line(f'if phase_{n} == "passive" then')
+        self.indent += 1
+        self._line(f'phase_{n} := "starting"')
+        self._line(f"tl_{n} := sim_clocktime")
+        self._line(f"tn_{n} := sim_clocktime + 0.0")
+        self.indent -= 1
+        self._line(f'elseif phase_{n} == "starting" then')
+        self.indent += 1
+        self._line("skip")
+        self.indent -= 1
+        self._line(f'elseif phase_{n} == "busy" and {n}_server_count < service_capacity then')
+        self.indent += 1
+        self._line(f'phase_{n} := "starting"')
+        self._line(f"tl_{n} := sim_clocktime")
+        self._line(f"tn_{n} := sim_clocktime + 0.0")
+        self.indent -= 1
+        self._line("endif")
+
         self.indent -= 1
         self._line("endrule")
 
@@ -428,6 +534,7 @@ class DEVSConverter:
         self._line("sim_clocktime := 0.0")
         self._blank()
 
+        multi = self._get_service_capacity() > 1
         for am in self.spec.atomic_models:
             self._comment(f"Initialize {am.name}")
             self._line(f"phase_{am.name} := \"{am.initial_state}\"")
@@ -436,6 +543,8 @@ class DEVSConverter:
             self._line(f"tn_{am.name} := {init_ta}")
             for vname, vspec in am.state_variables.items():
                 self._line(f"{am.name}_{vname} := {vspec.initial}")
+            if multi and self._is_server_component(am):
+                self._line(f"{am.name}_finish_list := []")
             self._blank()
 
         for vname, vspec in self.spec.state_variables.items():
@@ -606,3 +715,21 @@ class DEVSConverter:
             if am.name == name:
                 return am
         return None
+
+    def _get_service_capacity(self) -> int:
+        cap = self.spec.parameters.get("service_capacity")
+        return int(cap.value) if cap else 1
+
+    def _is_server_component(self, am: AtomicModelSpec) -> bool:
+        state_names = {s.name for s in am.states}
+        var_names = set(am.state_variables.keys())
+        return (
+            {"passive", "starting", "busy"} <= state_names
+            and {"queue_count", "server_count"} <= var_names
+        )
+
+    def _get_busy_time_advance(self, am: AtomicModelSpec) -> str:
+        for s in am.states:
+            if s.name == "busy":
+                return str(s.time_advance)
+        return "999999999.0"

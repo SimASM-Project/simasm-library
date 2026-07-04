@@ -302,6 +302,12 @@ class EventGraphConverter:
         self.pp.writeln(f"rule {rule_name}() =")
         self.pp.indent()
 
+        has_guard = vertex.guard is not None
+        if has_guard:
+            self.pp.comment(f"Guard: {vertex.guard}")
+            self.pp.writeln(f"if {vertex.guard} then")
+            self.pp.indent()
+
         # Parse and write state transition f_v
         if vertex.state_change:
             self.pp.comment(f"State transition: {vertex.state_change}")
@@ -317,7 +323,7 @@ class EventGraphConverter:
             edge_conditions = [e.condition.strip() if e.condition else "true" for e in outgoing_edges]
             if "feedback" in edge_conditions and "not_feedback" in edge_conditions:
                 self.pp.comment("Probabilistic branching (feedback)")
-                self.pp.writeln("let feedback = rnd.bernoulli(feedback_prob)")
+                self.pp.writeln("let feedback = feedback_decision < feedback_prob")
                 self.pp.blank()
             for edge in outgoing_edges:
                 self._write_edge_scheduling(edge)
@@ -329,6 +335,10 @@ class EventGraphConverter:
             self.pp.comment("Process cancelling edges E_c(G)")
             for edge in cancelling_edges:
                 self._write_edge_cancelling(edge)
+
+        if has_guard:
+            self.pp.dedent()
+            self.pp.writeln("endif")
 
         self.pp.dedent()
         self.pp.writeln("endrule")

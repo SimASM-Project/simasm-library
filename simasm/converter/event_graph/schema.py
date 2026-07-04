@@ -74,6 +74,10 @@ class VertexSpec(BaseModel):
         default="",
         description="State transition function using := notation (e.g., 'q := q + 1; p := p - 1')"
     )
+    guard: Optional[str] = Field(
+        default=None,
+        description="Guard condition; state_change and scheduling edges only execute when true"
+    )
     description: Optional[str] = None
 
 

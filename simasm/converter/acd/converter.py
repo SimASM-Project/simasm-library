@@ -371,8 +371,7 @@ class ACDConverter:
                 # Creator queues typically start with C and have initial_marking = 1
                 if name.startswith("C") and isinstance(initial, int) and initial == 1:
                     creator_queues.append(name)
-                # Server queues typically start with S
-                elif name.startswith("S"):
+                elif isinstance(initial, int) and initial > 0:
                     server_queues.append((name, initial))
 
         # Initialize creator tokens
@@ -496,6 +495,13 @@ class ACDConverter:
         # Get bindings to know token order
         bindings = self._parse_bindings(activity.at_begin.bind)
 
+        # Probabilistic branching: emit Bernoulli draw when arcs use feedback/not_feedback
+        arc_conditions = [a.condition.strip() if a.condition else "true" for a in activity.at_end]
+        if "feedback" in arc_conditions and "not_feedback" in arc_conditions:
+            self.pp.comment("Probabilistic branching (feedback)")
+            self.pp.writeln("let feedback = feedback_decision < feedback_prob")
+            self.pp.blank()
+
         for arc in activity.at_end:
             self.pp.comment(f"Arc {arc.arc}: {arc.action}")
 
@@ -503,7 +509,10 @@ class ACDConverter:
             has_condition = arc.condition and arc.condition.lower() != "true"
 
             if has_condition:
-                self.pp.writeln(f"if {arc.condition} then")
+                condition_str = arc.condition
+                if condition_str.strip() == "not_feedback":
+                    condition_str = "not feedback"
+                self.pp.writeln(f"if {condition_str} then")
                 self.pp.indent()
 
             # Parse the action string and detect sink queue destinations

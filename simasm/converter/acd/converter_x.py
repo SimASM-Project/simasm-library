@@ -372,7 +372,7 @@ class ACDConverter:
                        "not_feedback" in arc_conditions)
         if has_feedback:
             self.pp.comment("Probabilistic branching (feedback)")
-            self.pp.write_let("feedback", "rnd.bernoulli(feedback_prob)")
+            self.pp.write_let("feedback", "feedback_decision < feedback_prob")
             self.pp.blank()
 
         # Track new token counter for this rule

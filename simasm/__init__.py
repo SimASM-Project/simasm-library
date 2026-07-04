@@ -40,7 +40,7 @@ Alternative: Jupyter/Colab cell magics:
     ...
 """
 
-__version__ = "0.8.1"
+__version__ = "0.8.4"
 __author__ = "Steve Yeo"
 
 

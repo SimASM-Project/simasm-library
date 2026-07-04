@@ -449,7 +449,7 @@ class PureEventGraphConverter:
         edge_conditions = [self._translate_condition(e.condition) for e in scheduling_edges]
         if "feedback" in edge_conditions and "not_feedback" in edge_conditions:
             self.pp.comment("Probabilistic branching (feedback)")
-            self.pp.write_let("feedback", "rnd.bernoulli(feedback_prob)")
+            self.pp.write_let("feedback", "feedback_decision < feedback_prob")
             self.pp.blank()
 
         for i, edge in enumerate(scheduling_edges):
