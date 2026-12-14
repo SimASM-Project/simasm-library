@@ -401,7 +401,7 @@ def _run_msre_verification(parsed, base_path: Path, progress: bool) -> Any:
 
     if is_equivalent:
         msg = (f"Models are MACRO-STEP REFINEMENT EQUIVALENT "
-               f"(verified over {end_time}s simulation, {n} seed(s))")
+               f"(tested over {end_time}s simulation, {n} seed(s))")
     else:
         msg = (f"Models are NOT macro-step refinement equivalent "
                f"({equivalent_count}/{n} seeds equivalent, "
@@ -694,11 +694,13 @@ def convert_model(
     """
     Convert a JSON specification to SimASM code.
 
-    Supports Event Graph and ACD formalisms.
+    Supports Event Graph, ACD, and DEVS specifications. An ACD specification may be in the
+    classic dialect (activities with ``bto_event``) or the extended dialect (activities with
+    ``duration``); the matching converter is chosen from the keys of the activities.
 
     Args:
         source: Path to JSON file or JSON string
-        formalism: "event_graph" or "acd"
+        formalism: "event_graph" (or "eg"), "acd", or "devs"
         register_as: Optional model name to register
         output_file: Optional file path to write generated code
 
@@ -731,23 +733,10 @@ def convert_model(
         # Assume it's a JSON string
         json_data = json.loads(source)
 
-    # Convert based on formalism
-    if formalism == "event_graph":
-        from simasm.converter.event_graph.schema import EventGraphSpec
-        from simasm.converter.event_graph.converter import convert_eg
+    # Convert based on formalism (ACD specifications are routed by dialect)
+    from simasm.converter.dispatch import convert_json_data
 
-        spec = EventGraphSpec.from_dict(json_data)
-        simasm_code = convert_eg(spec)
-
-    elif formalism == "acd":
-        from simasm.converter.acd.schema import ACDSpec
-        from simasm.converter.acd.converter import convert_acd
-
-        spec = ACDSpec.from_dict(json_data)
-        simasm_code = convert_acd(spec)
-
-    else:
-        raise ValueError(f"Unsupported formalism: {formalism}. Use 'event_graph' or 'acd'.")
+    simasm_code = convert_json_data(json_data, formalism)
 
     # Register if requested
     if register_as:

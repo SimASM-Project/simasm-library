@@ -29,8 +29,8 @@ from datetime import datetime
 
 from .schema import (
     EventGraphSpec, VertexSpec, SchedulingEdgeSpec, CancellingEdgeSpec,
-    StateVariableSpec, ParameterSpec, RandomStreamSpec, ObservableSpec,
-    load_eg_from_json
+    ConditionalChangeSpec, StateVariableSpec, ParameterSpec, RandomStreamSpec,
+    ObservableSpec, load_eg_from_json, split_let_entry
 )
 
 
@@ -252,6 +252,7 @@ class EventGraphConverter:
         self.pp.comment("Event properties")
         self.pp.writeln("dynamic function event_rule(e: Event): Rule")
         self.pp.writeln("dynamic function event_scheduled_time(e: Event): Real")
+        self.pp.writeln("dynamic function event_priority_rank(e: Event): Int")
         self.pp.writeln("dynamic function event_parameters(e: Event): List<Any>")
         self.pp.blank()
 
@@ -314,6 +315,21 @@ class EventGraphConverter:
             self._write_state_change(vertex.state_change)
             self.pp.blank()
 
+        # Pre-state bindings: let name = expression (usable by the conditional
+        # changes and the edge conditions below)
+        if vertex.let:
+            self.pp.comment("Pre-state bindings")
+            for entry in vertex.let:
+                name, expr = split_let_entry(entry)
+                self.pp.writeln(f"let {name} = {expr}")
+            self.pp.blank()
+
+        # Guarded parts of f_v, in order
+        if vertex.conditional_changes:
+            for change in vertex.conditional_changes:
+                self._write_conditional_change(change)
+            self.pp.blank()
+
         # Get outgoing scheduling edges
         outgoing_edges = [e for e in self.spec.scheduling_edges if e.source == vertex.name]
 
@@ -364,6 +380,15 @@ class EventGraphConverter:
                 var_name = parts[0].strip()
                 expr = parts[1].strip()
                 self.pp.writeln(f"{var_name} := {expr}")
+
+    def _write_conditional_change(self, change: ConditionalChangeSpec):
+        """Write a guarded part of f_v: if condition then <assignments> endif."""
+        self.pp.comment(f"Conditional state transition: {change.state_change}")
+        self.pp.writeln(f"if {change.condition} then")
+        self.pp.indent()
+        self._write_state_change(change.state_change)
+        self.pp.dedent()
+        self.pp.writeln("endif")
 
     def _find_start_condition(self, target_name: str) -> Optional[str]:
         """
@@ -436,6 +461,10 @@ class EventGraphConverter:
         else:
             # Random stream or expression
             self.pp.writeln(f"event_scheduled_time({event_var}) := sim_clocktime + {delay}")
+
+        # Set priority rank: -gamma_e, so that the ascending FEL sort puts
+        # higher-priority events first among events with equal scheduled time
+        self.pp.writeln(f"event_priority_rank({event_var}) := {-edge.priority}")
 
         # Set parameters (empty for v2 simple model)
         self.pp.writeln(f"event_parameters({event_var}) := []")
@@ -513,6 +542,8 @@ class EventGraphConverter:
                 # String delay (e.g., "T_a") - add sim_clocktime offset
                 self.pp.writeln(f"event_scheduled_time({event_var}) := sim_clocktime + {time}")
 
+            # Initial events carry no edge, hence priority 0
+            self.pp.writeln(f"event_priority_rank({event_var}) := 0")
             self.pp.writeln(f"event_parameters({event_var}) := []")
             self.pp.writeln(f"lib.add(future_event_list, {event_var})")
             self.pp.blank()
@@ -530,8 +561,8 @@ class EventGraphConverter:
         self.pp.writeln("rule timing_routine() =")
         self.pp.indent()
 
-        self.pp.comment("Sort FEL by (scheduled_time, -priority)")
-        self.pp.writeln('lib.sort(future_event_list, "event_scheduled_time")')
+        self.pp.comment("Sort FEL by (scheduled_time, -priority): earliest first, then highest priority, ties by insertion order")
+        self.pp.writeln('lib.sort(future_event_list, "event_scheduled_time", "event_priority_rank")')
         self.pp.blank()
 
         self.pp.writeln("if lib.length(future_event_list) > 0 then")

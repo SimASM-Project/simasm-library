@@ -105,29 +105,9 @@ class ConvertEngine:
         Returns:
             Generated SimASM code
         """
-        if formalism == FormalismType.EVENT_GRAPH:
-            from simasm.converter.event_graph.schema import EventGraphSpec
-            from simasm.converter.event_graph.converter import convert_eg
+        from .dispatch import convert_json_data
 
-            spec = EventGraphSpec.from_dict(json_data)
-            return convert_eg(spec)
-
-        elif formalism == FormalismType.ACD:
-            from simasm.converter.acd.schema import ACDSpec
-            from simasm.converter.acd.converter import convert_acd
-
-            spec = ACDSpec.from_dict(json_data)
-            return convert_acd(spec)
-
-        elif formalism == FormalismType.DEVS:
-            from simasm.converter.devs.schema import DEVSSpec
-            from simasm.converter.devs.converter import convert_devs
-
-            spec = DEVSSpec.from_dict(json_data)
-            return convert_devs(spec)
-
-        else:
-            raise ValueError(f"Unsupported formalism: {formalism}")
+        return convert_json_data(json_data, formalism)
 
     def _resolve_path(self, path_str: str) -> Path:
         """Resolve a path relative to the base path.

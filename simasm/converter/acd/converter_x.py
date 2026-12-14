@@ -10,13 +10,34 @@ Implements FINE-GRAINED step semantics for trace equivalence with Event Graph:
 Based on:
 - Activity Scanning Algorithm from Tocher (1960), Carrie (1988)
 - Transformation proof: "Transformation of Activity Cycle Diagrams to ASM"
+
+Arc multiplicity (consume/produce count k > 1):
+- At-begin: ``count`` tokens are popped from the input queue, one ``lib.pop`` per
+  token. With ``bind_as`` = ``x`` and count 1 the binding is ``let x = lib.pop(...)``
+  (unchanged); with count k > 1 the k tokens are bound to ``x_1 .. x_k`` (flat
+  scheme), so ``bto_tokens`` stays a flat ``List<Token>`` and the at-end rule keeps
+  its ``lib.get(bound_tokens, i)`` access, with i the position of the token in the
+  consume order.
+- At-end: ``count`` tokens are added to the output queue, one ``lib.add`` per token.
+  ``token_source: "new"`` creates ``count`` new tokens; a bound source ``x`` with a
+  multi-token binding ``x_1 .. x_k`` releases one bound token per add (``x_i`` can
+  also be named directly); a single-token binding with count > 1 repeats the same
+  token and is flagged with a comment in the generated code.
+The marking update (``marking(q) -/+ count``) and the token list are therefore
+consistent for every count.
+
+Pre-state bindings (``let`` lists): ``at_begin.let`` and ``at_end[i].let`` hold
+``name = expression`` strings emitted as ``let name = expression`` at the start of
+the respective rule, before any consumption, arc condition or marking update. The
+at-end lets of all arcs are hoisted (in arc order, duplicates dropped) so a random
+draw or a pre-state test (``room = marking(Q3) < B``) is bound once per firing.
 """
 
 from typing import List, Dict, Any, Optional
-from .schema import (
+from .schema_x import (
     ACDSpec, ActivitySpec, QueueSpec, AtBeginSpec, AtEndArcSpec,
     TokenConsumeSpec, TokenProduceSpec, RandomStreamSpec,
-    TokenTypeSpec, ObservableSpec
+    TokenTypeSpec, ObservableSpec, split_let_entry
 )
 from ..codegen.pretty_printer import PrettyPrinter
 from ..codegen.ast_builder import ASTBuilder
@@ -305,17 +326,22 @@ class ACDConverter:
 
         self.pp.write_rule_start(f"at_begin_action_{activity.name.lower()}")
 
-        # Consume tokens from input queues
+        # Pre-state bindings (before any consumption)
+        self._write_let_list(activity.at_begin.let)
+
+        # Consume tokens from input queues (one pop per token, see module docstring)
         bound_tokens = []
         for consume in activity.at_begin.consume:
             self.pp.comment(f"Consume from {consume.queue}")
             self.pp.write_update(f"marking({consume.queue})",
                                f"marking({consume.queue}) - {consume.count}")
-            if consume.bind_as:
-                self.pp.write_let(consume.bind_as, f"lib.pop(tokens({consume.queue}))")
-                bound_tokens.append(consume.bind_as)
-            else:
-                self.pp.write_lib_call("pop", f"tokens({consume.queue})")
+            names = _binding_names(consume)
+            for i in range(consume.count):
+                if names:
+                    self.pp.write_let(names[i], f"lib.pop(tokens({consume.queue}))")
+                    bound_tokens.append(names[i])
+                else:
+                    self.pp.write_lib_call("pop", f"tokens({consume.queue})")
         self.pp.blank()
 
         # Additional at-begin actions
@@ -360,11 +386,30 @@ class ACDConverter:
         self.pp.write_rule_start(f"at_end_action_{activity.name.lower()}",
                                 [("bound_tokens", "List<Token>")])
 
-        # Build map from binding name to index in bound_tokens
-        binding_to_idx = {}
-        for idx, consume in enumerate(activity.at_begin.consume):
-            if consume.bind_as:
-                binding_to_idx[consume.bind_as] = idx
+        # Build map from binding name to index (or indices) in bound_tokens.
+        # bound_tokens is flat: the i-th bound token of the consume order sits at i.
+        # A multi-token binding x (count k > 1) maps x -> [i_1, .., i_k] and each
+        # x_j -> i_j, so both the group and its members can be released.
+        binding_to_idx: Dict[str, int] = {}
+        binding_to_group: Dict[str, List[int]] = {}
+        flat_idx = 0
+        for consume in activity.at_begin.consume:
+            names = _binding_names(consume)
+            if names:
+                if consume.count > 1:
+                    binding_to_group[consume.bind_as] = list(
+                        range(flat_idx, flat_idx + consume.count))
+                for name in names:
+                    binding_to_idx[name] = flat_idx
+                    flat_idx += 1
+
+        # Pre-state bindings hoisted from all arcs (before conditions and updates)
+        hoisted: List[str] = []
+        for arc in activity.at_end:
+            for entry in arc.let:
+                if entry not in hoisted:
+                    hoisted.append(entry)
+        self._write_let_list(hoisted)
 
         # Check for probabilistic branching (feedback/not_feedback pattern)
         arc_conditions = [arc.condition for arc in activity.at_end]
@@ -391,38 +436,39 @@ class ACDConverter:
             if condition != "true":
                 self.pp.write_if(condition)
 
-            # Produce tokens to output queues
+            # Produce tokens to output queues (one add per token, see module docstring)
             for prod_idx, produce in enumerate(arc.produce):
                 self.pp.comment(f"Produce to {produce.queue}")
 
                 if produce.token_source == "new":
-                    # Create new token
+                    # Create count new tokens
                     token_type = self.spec.queues[produce.queue].token_type
-                    var_name = f"new_token_{new_token_counter}"
-                    self.pp.write_let(var_name, f"new {token_type}")
-                    self.pp.write_lib_call("add", f"tokens({produce.queue})", var_name)
-                    new_token_counter += 1
-                elif produce.token_source:
-                    # Release bound token - look up by binding name
-                    binding_name = produce.token_source
-                    if binding_name in binding_to_idx:
-                        idx = binding_to_idx[binding_name]
-                        self.pp.write_let(binding_name,
-                                         f"lib.get(bound_tokens, {idx})")
-                        self.pp.write_lib_call("add", f"tokens({produce.queue})",
-                                              binding_name)
-                    else:
-                        # Fallback: use prod_idx
-                        self.pp.write_let(f"token_{prod_idx}",
-                                         f"lib.get(bound_tokens, {prod_idx})")
-                        self.pp.write_lib_call("add", f"tokens({produce.queue})",
-                                              f"token_{prod_idx}")
+                    for _ in range(produce.count):
+                        var_name = f"new_token_{new_token_counter}"
+                        self.pp.write_let(var_name, f"new {token_type}")
+                        self.pp.write_lib_call("add", f"tokens({produce.queue})", var_name)
+                        new_token_counter += 1
                 else:
-                    # Generic release
-                    self.pp.write_let(f"token_{prod_idx}",
-                                     f"lib.get(bound_tokens, {prod_idx})")
-                    self.pp.write_lib_call("add", f"tokens({produce.queue})",
-                                          f"token_{prod_idx}")
+                    # Release bound token(s): (name, index) pairs into bound_tokens
+                    binding_name = produce.token_source
+                    if binding_name and binding_name in binding_to_group:
+                        pairs = [(f"{binding_name}_{j + 1}", idx) for j, idx
+                                 in enumerate(binding_to_group[binding_name])]
+                    elif binding_name and binding_name in binding_to_idx:
+                        pairs = [(binding_name, binding_to_idx[binding_name])]
+                    else:
+                        # Fallback / generic release: use prod_idx
+                        pairs = [(f"token_{prod_idx}", prod_idx)]
+                    if produce.count != len(pairs):
+                        self.pp.comment(
+                            f"NOTE: produce count {produce.count} but "
+                            f"{len(pairs)} bound token(s) for '{binding_name}': "
+                            f"the same token is released repeatedly")
+                    for i in range(produce.count):
+                        name, idx = pairs[i % len(pairs)]
+                        if i < len(pairs):
+                            self.pp.write_let(name, f"lib.get(bound_tokens, {idx})")
+                        self.pp.write_lib_call("add", f"tokens({produce.queue})", name)
 
                 self.pp.write_update(f"marking({produce.queue})",
                                    f"marking({produce.queue}) + {produce.count}")
@@ -439,6 +485,16 @@ class ACDConverter:
                 self.pp.write_endif()
 
         self.pp.write_rule_end()
+        self.pp.blank()
+
+    def _write_let_list(self, entries: List[str]):
+        """Emit ``let name = expression`` for each ``name = expression`` entry."""
+        if not entries:
+            return
+        self.pp.comment("Pre-state bindings")
+        for entry in entries:
+            name, expr = split_let_entry(entry)
+            self.pp.write_let(name, expr)
         self.pp.blank()
 
     def _write_scanning_phase_single(self):
@@ -632,6 +688,15 @@ class ACDConverter:
         self.pp.blank()
 
 
+def _binding_names(consume: TokenConsumeSpec) -> List[str]:
+    """Names bound by a consume arc: [x] for count 1, [x_1, .., x_k] for count k > 1."""
+    if not consume.bind_as:
+        return []
+    if consume.count == 1:
+        return [consume.bind_as]
+    return [f"{consume.bind_as}_{i + 1}" for i in range(consume.count)]
+
+
 def convert_acd(spec: ACDSpec) -> str:
     """
     Convenience function to convert an ACD spec to SimASM.
@@ -644,3 +709,9 @@ def convert_acd(spec: ACDSpec) -> str:
     """
     converter = ACDConverter(spec)
     return converter.convert()
+
+
+def convert_acd_from_json(json_path: str) -> str:
+    """Load an ACD specification in the extended (schema_x) format and convert it."""
+    from .schema_x import load_acd_from_json
+    return convert_acd(load_acd_from_json(json_path))

@@ -361,7 +361,7 @@ class SimASMMagics(Magics):
 
         if is_equivalent:
             msg = (f"Models are MACRO-STEP REFINEMENT EQUIVALENT "
-                   f"(verified over {end_time}s simulation, {n} seed(s))")
+                   f"(tested over {end_time}s simulation, {n} seed(s))")
         else:
             msg = (f"Models are NOT macro-step refinement equivalent "
                    f"({equivalent_count}/{n} seeds equivalent, "

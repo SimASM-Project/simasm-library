@@ -352,7 +352,7 @@ def plot_ns_convergence(
 
     # Add annotation if all equivalent
     if result.is_equivalent:
-        ax.annotate('All seeds verified EQUIVALENT',
+        ax.annotate('All seeds tested EQUIVALENT',
                     xy=(0.5, 0.02), xycoords='axes fraction',
                     ha='center', fontsize=10, color='green',
                     fontweight='bold')
@@ -475,7 +475,7 @@ def print_verification_summary(result: "TraceVerificationResult") -> None:
     print(f"Time elapsed: {result.time_elapsed:.2f}s")
 
     if hasattr(result, 'num_seeds') and result.num_seeds > 1:
-        print(f"Seeds verified: {result.equivalent_count}/{result.num_seeds}")
+        print(f"Seeds tested equivalent: {result.equivalent_count}/{result.num_seeds}")
 
     print("\nModel Statistics:")
     print("-" * 50)

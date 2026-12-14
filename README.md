@@ -282,6 +282,14 @@ python -m simasm.experimenter.cli simasm/input/experiments/littles_law_eg.simasm
 python -m simasm.experimenter.cli --verify simasm/input/experiments/mm5_verification.simasm
 ```
 
+### Converting model specifications
+
+`simasm.convert_model(path, formalism=...)`, the `%%simasm convert` cell, and `simasm.converter.convert_json_to_simasm(path, formalism)` turn a JSON specification into SimASM code. The formalism is `event_graph` (or `eg`), `acd`, or `devs`. Activity Cycle Diagram specifications come in two dialects, and the converter is chosen from the keys of the activities: an activity with `bto_event` is in the classic dialect, an activity with `duration` (with `consume` and `produce` entries and multiplicities) is in the extended dialect. A specification that mixes the two is rejected.
+
+### Profiling rules
+
+`RuleEvaluatorConfig(profile_rules=True)` makes the rule evaluator record, for every named rule, the number of calls and the wall-clock time, both including and excluding the rules it calls. The figures are in `RuleEvaluator.rule_profile` as `name -> [calls, inclusive_s, exclusive_s]`, and `reset_rule_profile()` clears them. The option is off by default, changes no semantics, and adds two clock reads per rule call when on. Shares that are meant to add up to the run time must be taken from the exclusive times.
+
 ## Repository Structure
 
 ```

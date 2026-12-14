@@ -25,9 +25,30 @@ References:
 - Law (2013) Next-Event Time-Advance Algorithm
 """
 
-from typing import Optional, List, Dict, Any, Union
-from pydantic import BaseModel, Field
+import re
+from typing import Optional, List, Dict, Any, Union, Tuple
+from pydantic import BaseModel, Field, field_validator
 from enum import Enum
+
+
+# =============================================================================
+# PRE-STATE BINDINGS ("let" lists)
+# =============================================================================
+
+_LET_ENTRY = re.compile(r"^\s*(?:let\s+)?([A-Za-z_]\w*)\s*=(?!=)\s*(.+?)\s*$")
+
+
+def split_let_entry(entry: str) -> Tuple[str, str]:
+    """
+    Split a ``name = expression`` (optionally ``let name = expression``) entry
+    of a vertex ``let`` list into ``(name, expression)``. The first ``=`` after
+    the identifier separates the two; ``==`` inside the expression is left intact.
+    """
+    m = _LET_ENTRY.match(entry)
+    if not m:
+        raise ValueError(
+            f"let entry must have the form 'name = expression', got: {entry!r}")
+    return m.group(1), m.group(2)
 
 
 # =============================================================================
@@ -55,6 +76,18 @@ class VariableType(str, Enum):
 # VERTEX (EVENT) SPECIFICATION - State Transition Functions F
 # =============================================================================
 
+class ConditionalChangeSpec(BaseModel):
+    """
+    A guarded part of f_v: ``state_change`` is applied only when ``condition``
+    holds. Emitted as ``if condition then <assignments> endif`` after the
+    vertex's ``let`` bindings and before its scheduling edges.
+    """
+    condition: str = Field(description="Predicate guarding this part of f_v")
+    state_change: str = Field(
+        description="Assignments using := notation, applied when condition holds"
+    )
+
+
 class VertexSpec(BaseModel):
     """
     Event vertex with state transition function f_v.
@@ -62,6 +95,12 @@ class VertexSpec(BaseModel):
     The state_change field uses natural assignment notation:
         "q := q + 1"              - Single assignment
         "q := q - 1; p := p - 1"  - Multiple assignments
+
+    Emission order inside the event rule (inside the guard, if any):
+        1. state_change          (unconditional assignments)
+        2. let                   (pre-state bindings, ``let name = expression``)
+        3. conditional_changes   (``if c then ... endif``, in order)
+        4. scheduling edges      (in JSON order; conditions may use let names)
 
     Examples from formalism:
         f_Arrive: q ← q + 1
@@ -78,7 +117,23 @@ class VertexSpec(BaseModel):
         default=None,
         description="Guard condition; state_change and scheduling edges only execute when true"
     )
+    let: List[str] = Field(
+        default_factory=list,
+        description="Pre-state bindings 'name = expression', emitted as 'let name = expression' "
+                    "after state_change; edge conditions and conditional_changes may use the names"
+    )
+    conditional_changes: List[ConditionalChangeSpec] = Field(
+        default_factory=list,
+        description="Guarded parts of f_v, emitted after the let bindings and before the edges"
+    )
     description: Optional[str] = None
+
+    @field_validator("let")
+    @classmethod
+    def _validate_let(cls, entries: List[str]) -> List[str]:
+        for entry in entries:
+            split_let_entry(entry)
+        return entries
 
 
 # =============================================================================

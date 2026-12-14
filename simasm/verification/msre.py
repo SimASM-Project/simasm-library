@@ -51,6 +51,9 @@ class MSREResult:
     total_steps_b: int
     step_profile: List[Tuple[int, int]] = field(default_factory=list)
     failure: Optional[MSREFailure] = None
+    # Largest |t_A - t_B| over the compared boundaries (diagnostic; the
+    # comparison itself uses a 1e-10 tolerance).
+    max_boundary_time_diff: float = 0.0
 
     @property
     def step_profile_summary(self) -> dict:
@@ -84,22 +87,29 @@ class MacroStepRefinementVerifier:
         label_a = self._ts_a.current_label
         label_b = self._ts_b.current_label
 
-        if label_a != label_b:
-            return MSREResult(
-                seed=seed,
-                is_equivalent=False,
-                boundaries_checked=0,
-                total_steps_a=0,
-                total_steps_b=0,
-                failure=MSREFailure(
-                    boundary_k=0,
-                    reason="initial_mismatch",
-                    sim_time_a=self._ts_a.sim_time,
-                    sim_time_b=self._ts_b.sim_time,
-                    label_a=label_a,
-                    label_b=label_b,
-                ),
-            )
+        # The initial states are compared only when neither model can step:
+        # then each initial state is its own first alignment state. Otherwise
+        # the first alignment states are compared at the first boundary below
+        # (Algorithm 1's initial guard), after the zero-time applications that
+        # precede them, so an initial-state difference that the models resolve
+        # before the first clock advance is not a verdict (paper Theorem 5).
+        if not self._ts_a.can_step() and not self._ts_b.can_step():
+            if label_a != label_b:
+                return MSREResult(
+                    seed=seed,
+                    is_equivalent=False,
+                    boundaries_checked=0,
+                    total_steps_a=0,
+                    total_steps_b=0,
+                    failure=MSREFailure(
+                        boundary_k=0,
+                        reason="initial_mismatch",
+                        sim_time_a=self._ts_a.sim_time,
+                        sim_time_b=self._ts_b.sim_time,
+                        label_a=label_a,
+                        label_b=label_b,
+                    ),
+                )
 
         prev_time_a = self._ts_a.sim_time
         prev_time_b = self._ts_b.sim_time
@@ -109,6 +119,7 @@ class MacroStepRefinementVerifier:
         total_steps_a = 0
         total_steps_b = 0
         step_profile: List[Tuple[int, int]] = []
+        max_time_diff = 0.0
 
         while self._ts_a.can_step() or self._ts_b.can_step():
             # Advance A to next tick boundary
@@ -148,6 +159,7 @@ class MacroStepRefinementVerifier:
                     total_steps_a=total_steps_a,
                     total_steps_b=total_steps_b,
                     step_profile=step_profile,
+                    max_boundary_time_diff=max_time_diff,
                     failure=MSREFailure(
                         boundary_k=k,
                         reason=reason,
@@ -163,7 +175,10 @@ class MacroStepRefinementVerifier:
             if terminated_a != terminated_b:
                 return _fail("termination_mismatch")
 
-            if abs(boundary_time_a - boundary_time_b) > 1e-10:
+            time_diff = abs(boundary_time_a - boundary_time_b)
+            if time_diff > max_time_diff:
+                max_time_diff = time_diff
+            if time_diff > 1e-10:
                 return _fail("time_divergence")
 
             if prev_obs_a != prev_obs_b:
@@ -182,6 +197,7 @@ class MacroStepRefinementVerifier:
             total_steps_a=total_steps_a,
             total_steps_b=total_steps_b,
             step_profile=step_profile,
+            max_boundary_time_diff=max_time_diff,
         )
 
 

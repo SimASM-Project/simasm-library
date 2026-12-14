@@ -19,9 +19,36 @@ Fine-grained step semantics:
 - Enables trace equivalence with Event Graph models
 """
 
-from typing import Optional, List, Dict, Any, Union, Literal
+import re
+from typing import Optional, List, Dict, Any, Union, Literal, Tuple
 from pydantic import BaseModel, Field, field_validator, model_validator
 from enum import Enum
+
+
+# =============================================================================
+# PRE-STATE BINDINGS ("let" lists)
+# =============================================================================
+
+_LET_ENTRY = re.compile(r"^\s*(?:let\s+)?([A-Za-z_]\w*)\s*=(?!=)\s*(.+?)\s*$")
+
+
+def split_let_entry(entry: str) -> Tuple[str, str]:
+    """
+    Split a ``name = expression`` (optionally ``let name = expression``) entry
+    of a ``let`` list into ``(name, expression)``. The first ``=`` after the
+    identifier separates the two; ``==`` inside the expression is left intact.
+    """
+    m = _LET_ENTRY.match(entry)
+    if not m:
+        raise ValueError(
+            f"let entry must have the form 'name = expression', got: {entry!r}")
+    return m.group(1), m.group(2)
+
+
+def _validate_let_list(entries: List[str]) -> List[str]:
+    for entry in entries:
+        split_let_entry(entry)
+    return entries
 
 
 # =============================================================================
@@ -196,6 +223,17 @@ class AtBeginSpec(BaseModel):
         default_factory=list,
         description="Additional state updates at activity begin"
     )
+    let: List[str] = Field(
+        default_factory=list,
+        description=("Pre-state bindings 'name = expression', emitted as "
+                     "'let name = expression' at the start of the at-begin rule, "
+                     "before any token consumption")
+    )
+
+    @field_validator("let")
+    @classmethod
+    def _check_let(cls, v: List[str]) -> List[str]:
+        return _validate_let_list(v)
 
 
 class AtEndArcSpec(BaseModel):
@@ -217,6 +255,21 @@ class AtEndArcSpec(BaseModel):
         default_factory=list,
         description="Additional state updates for this arc"
     )
+    let: List[str] = Field(
+        default_factory=list,
+        description=("Pre-state bindings 'name = expression', emitted as "
+                     "'let name = expression' at the start of the at-end rule, "
+                     "before any arc condition or marking update (the lets of all "
+                     "arcs of the activity are hoisted there, duplicates dropped). "
+                     "Use it to draw a random stream once per firing and reuse it "
+                     "in several arc conditions, or to test the pre-state "
+                     "(e.g. 'room = marking(Q3) < B') before the arcs mutate it")
+    )
+
+    @field_validator("let")
+    @classmethod
+    def _check_let(cls, v: List[str]) -> List[str]:
+        return _validate_let_list(v)
 
 
 class ActivitySpec(BaseModel):
@@ -615,7 +668,8 @@ def parse_pure_acd_json(data: Dict[str, Any]) -> "ACDSpec":
         at_begin = AtBeginSpec(
             condition=at_begin_data.get("condition", "true"),
             consume=consume_list,
-            actions=_parse_actions(at_begin_data.get("actions", []))
+            actions=_parse_actions(at_begin_data.get("actions", [])),
+            let=list(at_begin_data.get("let", []))
         )
 
         # Parse at-end arcs
@@ -633,7 +687,8 @@ def parse_pure_acd_json(data: Dict[str, Any]) -> "ACDSpec":
             at_end_arcs.append(AtEndArcSpec(
                 condition=arc_data.get("condition", "true"),
                 produce=produce_list,
-                actions=_parse_actions(arc_data.get("actions", []))
+                actions=_parse_actions(arc_data.get("actions", [])),
+                let=list(arc_data.get("let", []))
             ))
 
         activities.append(ActivitySpec(

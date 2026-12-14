@@ -43,6 +43,15 @@ from .event_graph.converter import convert_eg, convert_eg_from_json, EventGraphC
 # ACD converters
 from .acd.schema import ACDSpec
 from .acd.converter import convert_acd, convert_acd_from_json, ACDConverter
+# ACD converters for the extended dialect (duration, consume and produce with multiplicity)
+from .acd.converter_x import convert_acd as convert_acd_x, convert_acd_from_json as convert_acd_x_from_json
+
+# DEVS converters
+from .devs.schema import DEVSSpec
+from .devs.converter import convert_devs, convert_devs_from_json
+
+# One dispatch point for all three formalisms (routes ACD specifications by dialect)
+from .dispatch import acd_dialect, convert_json_data, convert_json_to_simasm
 
 __all__ = [
     # DSL conversion
@@ -51,4 +60,9 @@ __all__ = [
     "EventGraphSpec", "EventGraphConverter", "convert_eg", "convert_eg_from_json",
     # ACD
     "ACDSpec", "ACDConverter", "convert_acd", "convert_acd_from_json",
+    "convert_acd_x", "convert_acd_x_from_json",
+    # DEVS
+    "DEVSSpec", "convert_devs", "convert_devs_from_json",
+    # Dispatch
+    "acd_dialect", "convert_json_data", "convert_json_to_simasm",
 ]

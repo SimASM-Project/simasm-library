@@ -74,6 +74,7 @@ def run_single_seed_msre(
         "boundaries_checked": result.boundaries_checked,
         "total_steps_a": result.total_steps_a,
         "total_steps_b": result.total_steps_b,
+        "max_boundary_time_diff": result.max_boundary_time_diff,
         "step_profile_summary": result.step_profile_summary,
         "failure": {
             "boundary_k": result.failure.boundary_k,
@@ -142,7 +143,7 @@ def run_msre_verification(spec_path: str, end_time: float = 10000.0, verbose: bo
     print("\n" + "=" * 70)
     if all_equivalent:
         print(f"  RESULT: MACRO-STEP REFINEMENT EQUIVALENT")
-        print(f"  All {len(spec.seeds)} seeds verified equivalent!")
+        print(f"  All {len(spec.seeds)} seeds tested equivalent!")
 
         avg_boundaries = sum(r["boundaries_checked"] for r in seed_results) / len(seed_results)
         avg_steps_a = sum(r["total_steps_a"] for r in seed_results) / len(seed_results)

@@ -10,6 +10,7 @@ Contains:
 - RuleEvaluator: Executes statements, produces UpdateSets
 """
 
+import os
 from abc import ABC
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple, Callable
@@ -164,23 +165,41 @@ class ForallStmt(Stmt):
         forall x in collection do body endforall
         forall x in collection with condition do body endforall
     
-    Parallel semantics:
-    - All iterations see ORIGINAL state (not effects of other iterations)
-    - Updates from all iterations are merged
-    - Conflicting updates (same location, different values) raise error
-    
+    Sequential semantics (SimASM 0.9.0 and later):
+    - The collection is evaluated once, on the state at entry, giving a
+      finite ordered list c_1, ..., c_k. Lists keep their order; domains
+      and sets iterate in the deterministic order the runtime uses for
+      that collection.
+    - For i = 1, ..., k in order: bind x := c_i, evaluate the guard on the
+      current state (after the updates of iterations 1 to i-1), and if it
+      holds evaluate the body and apply its updates to the state at once.
+    - The cumulative update set records, per location, the last value
+      written (same convention as seq and while).
+    - Unrolling: a forall over c_1, ..., c_k is the sequential composition
+      body[x := c_1] ; ... ; body[x := c_k], each guarded at its turn.
+    - When the iterations are independent (no iteration reads a location
+      another iteration writes, and the written locations are pairwise
+      distinct) the result equals that of the standard parallel forall of
+      Borger and Stark.
+    - Inside a par block the forall keeps its internal sequential
+      semantics, but its cumulative updates join the par merge and the
+      state is restored, so the other par branches see the entry state.
+
+    Legacy parallel semantics (all iterations see the entry state, updates
+    merged with conflict detection) are available for one release cycle
+    through RuleEvaluatorConfig.parallel_forall or the environment
+    variable SIMASM_PARALLEL_FORALL=1.
+
     Examples:
         // Without guard
         forall e in OutEdges(v) do
             schedule_event(target(e), delay(e))
         endforall
-        
+
         // With guard (only edges where condition is true)
         forall e in OutEdges(v) with edge_enabled(e) do
             schedule_event(target(e), delay(e))
         endforall
-    
-    Note: Use 'while' if iterations need to see effects of previous iterations.
     """
     var_name: str
     collection: Term
@@ -318,7 +337,13 @@ class LibCallStmt(Stmt):
     
     Used when lib function modifies state (e.g., lib.add, lib.remove).
     Return value is discarded.
-    
+
+    Note: lib.add and lib.remove mutate a list-valued location in place
+    within the current step rather than producing an entry in the update
+    set. This is an implementation shortcut for the update L := L u {e}
+    (or L \\ {e}); under sequential composition and sequential forall the
+    two are observationally the same.
+
     Example:
         lib.add(queue, load)
         lib.remove(queue, load)
@@ -492,10 +517,23 @@ class RuleEvaluatorConfig:
         max_while_iterations: Safety limit for while loops (default 10000)
         max_recursion_depth: Safety limit for rule recursion (default 1000)
         print_callback: Custom callback for print statements (default: print to console)
+        parallel_forall: Legacy switch (default False). When True, forall uses
+            the pre-0.9.0 parallel semantics: every iteration sees the entry
+            state and the iterations' update sets are merged with conflict
+            detection. Also enabled by the environment variable
+            SIMASM_PARALLEL_FORALL=1. Kept for one release cycle.
     """
     max_while_iterations: int = 10000
     max_recursion_depth: int = 1000
     print_callback: Optional[Callable[[Any], None]] = None
+    parallel_forall: bool = field(
+        default_factory=lambda: os.environ.get("SIMASM_PARALLEL_FORALL", "0") == "1"
+    )
+    # When True, invoke_rule accumulates per-rule call counts and wall-clock
+    # time (inclusive of nested rule calls, and exclusive of them) in
+    # RuleEvaluator.rule_profile. Diagnostic only; adds two clock reads per
+    # rule call.
+    profile_rules: bool = False
 
 
 # ============================================================================
@@ -512,7 +550,8 @@ class RuleEvaluator:
     - SeqStmt: Sequential execution, applies updates immediately
     - IfStmt: Conditional branching
     - WhileStmt: Loop with all iterations in one step
-    - ForallStmt: Parallel iteration, merges updates
+    - ForallStmt: Sequential iteration, applies each iteration's updates immediately
+      (legacy parallel semantics under RuleEvaluatorConfig.parallel_forall)
     - LetStmt: Binds variable in environment
     - RuleCallStmt: Invokes another rule
     - PrintStmt: Debug output
@@ -546,7 +585,31 @@ class RuleEvaluator:
         self._config = config or RuleEvaluatorConfig()
         self._recursion_depth = 0
         self._call_stack: List[str] = []  # For debugging
+        # Active only while a sequential forall runs inside a par block:
+        # maps each location overwritten by an immediate apply to the value
+        # it had before, so the par branch can be undone afterwards.
+        self._undo_log: Optional[Dict[Location, Any]] = None
+        # Per-rule profile (config.profile_rules): name -> [calls, inclusive_s, exclusive_s]
+        self.rule_profile: Dict[str, List[float]] = {}
+        self._profile_child_time: List[float] = []  # time spent in callees, per active frame
         logger.debug(f"Created RuleEvaluator with config: {self._config}")
+
+    def reset_rule_profile(self) -> None:
+        """Clear the accumulated per-rule profile."""
+        self.rule_profile = {}
+        self._profile_child_time = []
+
+    def _apply(self, updates: UpdateSet) -> None:
+        """Apply updates to the state at once (sequential composition).
+
+        Records the overwritten values when an undo log is active
+        (forall inside par, see _eval_single_parallel).
+        """
+        if self._undo_log is not None:
+            for update in updates:
+                if update.location not in self._undo_log:
+                    self._undo_log[update.location] = self._state.get(update.location)
+        updates.apply_to(self._state)
     
     @property
     def state(self) -> ASMState:
@@ -640,24 +703,38 @@ class RuleEvaluator:
                 rule_name
             )
         
+        profiling = self._config.profile_rules
+        if profiling:
+            import time as _time
+            t_start = _time.perf_counter()
+            self._profile_child_time.append(0.0)
         try:
             logger.debug(f"Invoking rule: {rule_name}({args}) [depth={self._recursion_depth}]")
-            
+
             # Create new environment with parameters bound
             rule_env = env.child()
             for param, value in zip(rule.parameters, args):
                 rule_env.bind(param, value)
-            
+
             # Evaluate rule body
             if rule.body is None:
                 logger.debug(f"Rule {rule_name} has no body (built-in)")
                 return UpdateSet()
-            
+
             return self.eval(rule.body, rule_env)
-            
+
         finally:
             self._recursion_depth -= 1
             self._call_stack.pop()
+            if profiling:
+                inclusive = _time.perf_counter() - t_start
+                child = self._profile_child_time.pop()
+                entry = self.rule_profile.setdefault(rule_name, [0, 0.0, 0.0])
+                entry[0] += 1
+                entry[1] += inclusive
+                entry[2] += inclusive - child
+                if self._profile_child_time:
+                    self._profile_child_time[-1] += inclusive
     
     def get_call_stack(self) -> List[str]:
         """Get current call stack (for debugging)."""
@@ -718,7 +795,7 @@ class RuleEvaluator:
             sub_updates = self.eval(sub_stmt, env)
             
             # Apply to state immediately (sequential semantics)
-            sub_updates.apply_to(self._state)
+            self._apply(sub_updates)
             
             # Track cumulative updates - in sequential mode, later values override
             for update in sub_updates:
@@ -779,7 +856,7 @@ class RuleEvaluator:
             body_updates = self.eval(stmt.body, env)
             
             # Apply immediately (sequential semantics)
-            body_updates.apply_to(self._state)
+            self._apply(body_updates)
             
             # Merge into cumulative (handle overrides)
             for update in body_updates:
@@ -793,12 +870,18 @@ class RuleEvaluator:
     def _eval_forall(self, stmt: ForallStmt, env: Environment) -> UpdateSet:
         """
         Evaluate forall iteration.
-        
-        Parallel semantics:
-        - All iterations see ORIGINAL state
-        - Updates are collected and merged at end
+
+        Sequential semantics (default, see ForallStmt):
+        - The collection is evaluated once, on the entry state
+        - Iterations run in collection order; each guard is evaluated on the
+          current state and each body's updates are applied immediately
+        - The cumulative update set keeps the last value written per location
+
+        Legacy parallel semantics (config.parallel_forall):
+        - All iterations see the entry state
+        - Updates are collected and merged at the end
         - Conflicts (same location, different values) raise error
-        
+
         If guard is specified, only items where guard evaluates to true are processed.
         """
         # Evaluate collection
@@ -828,11 +911,20 @@ class RuleEvaluator:
                     continue  # Skip this item
             
             processed_count += 1
-            
-            # Evaluate body (does NOT apply to state yet)
+
+            if not self._config.parallel_forall:
+                # Sequential semantics: apply this iteration's updates at once,
+                # so later iterations and guards see them (same treatment as
+                # SeqStmt and WhileStmt; last value written wins).
+                body_updates = self.eval(stmt.body, iter_env)
+                self._apply(body_updates)
+                for update in body_updates:
+                    updates._updates[update.location] = update.value
+                continue
+
+            # Legacy parallel semantics: evaluate body on the entry state
+            # (does NOT apply to state yet) and merge with conflict detection.
             body_updates = self.eval(stmt.body, iter_env)
-            
-            # Merge updates (conflict detection applies)
             try:
                 updates.merge(body_updates)
             except UpdateConflictError as e:
@@ -922,10 +1014,27 @@ class RuleEvaluator:
         """
         # For most statements, we can just evaluate normally
         # But we need to NOT apply SeqStmt/WhileStmt updates mid-execution
-        if isinstance(stmt, (SkipStmt, UpdateStmt, IfStmt, ForallStmt, 
+        if isinstance(stmt, (SkipStmt, UpdateStmt, IfStmt,
                             LetStmt, RuleCallStmt, PrintStmt, ChooseStmt,
                             LibCallStmt, RndCallStmt)):
             return self.eval(stmt, env)
+        elif isinstance(stmt, ForallStmt):
+            if self._config.parallel_forall:
+                return self.eval(stmt, env)
+            # Sequential forall inside par: the loop keeps its internal
+            # sequential semantics, but the par block must see only the
+            # cumulative update set. Record every value the loop overwrites
+            # (including nested seq/while/forall applies) and restore them,
+            # so the sibling branches observe the entry state.
+            outer_log = self._undo_log
+            self._undo_log = {}
+            try:
+                updates = self._eval_forall(stmt, env)
+                for location, old_value in self._undo_log.items():
+                    self._state.set(location, old_value)
+            finally:
+                self._undo_log = outer_log
+            return updates
         elif isinstance(stmt, SeqStmt):
             # Nested sequence in parallel - still parallel semantics
             updates = UpdateSet()

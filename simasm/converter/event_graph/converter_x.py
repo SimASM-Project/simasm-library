@@ -10,7 +10,7 @@ Implements the next-event time-advance algorithm as described in
 
 import re
 from typing import List, Dict, Any, Optional, Union
-from .schema import (
+from .schema_x import (
     PureEventGraphSpec, PureVertexSpec, PureSchedulingEdgeSpec, PureCancellingEdgeSpec,
     EntitySpec, StateVariableSpec, ParameterSpec, RandomStreamSpec,
     ObservableSpec, ResourceSpec, PredicateSpec, ParamSpec,
